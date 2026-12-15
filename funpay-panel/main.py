@@ -60,8 +60,9 @@ def order_json(o):
 @app.get("/api/me")
 async def me(request: Request):
     a=get_account(request)
-    return {"username":a.username,"balance":a.total_balance,"currency":currency_name(a.currency),
-            "active_sales":a.active_sales or 0,"active_purchases":a.active_purchases or 0,"account_id":a.id}
+    return {"username":getattr(a,"username","FunPay"),"balance":getattr(a,"total_balance",None),
+            "currency":currency_name(getattr(a,"currency","")),"active_sales":getattr(a,"active_sales",0) or 0,
+            "active_purchases":getattr(a,"active_purchases",0) or 0,"account_id":getattr(a,"id",None)}
 
 @app.get("/api/orders")
 async def orders(request: Request, status: str = "all"):
