@@ -225,7 +225,7 @@ def _run_plugins(cfg,event,account):
         except Exception: logging.exception("GoldDesk plugin failed: %s",path.name)
 
 def _auto_raise_worker(sid,account,stop_event):
-    next_raise=time.time()+24*3600
+    next_raise=time.time()+int(_cfg(sid).get("raise_interval_hours",24))*3600
     while not stop_event.wait(30):
         cfg=_cfg(sid)
         if not cfg.get("raise_enabled"):
