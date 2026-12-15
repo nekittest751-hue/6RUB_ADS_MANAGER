@@ -1,11 +1,12 @@
-import os, secrets, logging
+import os, secrets, logging, threading, json, importlib.util
+from pathlib import Path
 from datetime import datetime
 from typing import Any
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from FunPayAPI import Account, types
+from FunPayAPI import Account, types, Runner, enums
 
 logging.basicConfig(level=logging.WARNING)
 app = FastAPI(title="GoldDesk")
@@ -171,9 +172,155 @@ async def analytics(request:Request):
                 "currencies":list({x["currency"] for x in items})}
     except Exception as e: raise HTTPException(502,"Аналитика временно недоступна: "+str(e)[:160])
 
+
+BOT_CONFIG = {}
+BOT_THREADS = {}
+BOT_STATS = {}
+BOT_LOCK = threading.RLock()
+PLUGINS_DIR = Path("plugins")
+PLUGINS_DIR.mkdir(exist_ok=True)
+DEFAULT_BOT_CONFIG = {
+    "welcome_enabled": False, "welcome_text": "Привет! Спасибо за сообщение. Скоро отвечу 🙂",
+    "commands_enabled": True, "commands": [{"trigger": "!help", "response": "Доступные команды: !help — помощь."}],
+    "delivery_enabled": False, "delivery_rules": [], "raise_enabled": False,
+    "raise_interval_hours": 24, "plugins_enabled": []
+}
+
+class BotConfigPayload(BaseModel):
+    welcome_enabled: bool = False
+    welcome_text: str = Field(default="Привет! Спасибо за сообщение. Скоро отвечу 🙂", max_length=2000)
+    commands_enabled: bool = True
+    commands: list[dict] = Field(default_factory=list, max_length=30)
+    delivery_enabled: bool = False
+    delivery_rules: list[dict] = Field(default_factory=list, max_length=50)
+    raise_enabled: bool = False
+    raise_interval_hours: int = Field(default=24, ge=24, le=168)
+    plugins_enabled: list[str] = Field(default_factory=list, max_length=30)
+
+def _sid(request):
+    sid=request.cookies.get(COOKIE_NAME, "")
+    if sid not in SESSIONS: raise HTTPException(401, "Сессия истекла. Войди снова.")
+    return sid
+
+def _cfg(sid):
+    with BOT_LOCK:
+        if sid not in BOT_CONFIG: BOT_CONFIG[sid]=json.loads(json.dumps(DEFAULT_BOT_CONFIG))
+        return BOT_CONFIG[sid]
+
+def _plugins():
+    return [{"id":p.stem,"name":p.stem.replace("_"," ").title(),"file":p.name}
+            for p in sorted(PLUGINS_DIR.glob("*.py")) if not p.name.startswith("_")]
+
+def _run_plugins(cfg,event,account):
+    # Only trusted server-side Python files are loaded. Public .py uploads are intentionally unsupported.
+    for plugin_id in cfg.get("plugins_enabled",[]):
+        path=PLUGINS_DIR/(str(plugin_id)+".py")
+        if not path.is_file() or path.name.startswith("_"): continue
+        try:
+            spec=importlib.util.spec_from_file_location("golddesk_plugin_"+path.stem,path)
+            if not spec or not spec.loader: continue
+            module=importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+            hook=getattr(module,"on_event",None)
+            if callable(hook): hook(event,{"account":account,"send_message":account.send_message})
+        except Exception: logging.exception("GoldDesk plugin failed: %s",path.name)
+
+def _bot_worker(sid,account,stop_event):
+    try:
+        runner=Runner(account)
+        for event in runner.listen(requests_delay=5):
+            if stop_event.is_set(): break
+            cfg=_cfg(sid)
+            stats=BOT_STATS.setdefault(sid,{"events":0,"sent":0,"delivered":0,"last_error":""})
+            try:
+                stats["events"]+=1
+                if event.type is enums.EventTypes.NEW_MESSAGE:
+                    msg=event.message
+                    if getattr(msg,"author_id",None)==getattr(account,"id",None): continue
+                    text=(getattr(msg,"text","") or "").strip()
+                    chat_id=getattr(msg,"chat_id",None)
+                    if chat_id is None: continue
+                    if cfg.get("commands_enabled"):
+                        for command in cfg.get("commands",[]):
+                            trigger=str(command.get("trigger","")).strip()
+                            answer=str(command.get("response","")).strip()
+                            if trigger and answer and text.lower()==trigger.lower():
+                                account.send_message(chat_id,answer[:4000]); stats["sent"]+=1
+                                break
+                    if cfg.get("welcome_enabled"):
+                        welcomed=BOT_STATS.setdefault(sid,{}).setdefault("welcomed_chats",[])
+                        if str(chat_id) not in welcomed and cfg.get("welcome_text"):
+                            account.send_message(chat_id,str(cfg["welcome_text"])[:4000])
+                            welcomed.append(str(chat_id)); stats["sent"]+=1
+                elif event.type is enums.EventTypes.NEW_ORDER and cfg.get("delivery_enabled"):
+                    order=event.order; order_id=str(getattr(order,"id",""))
+                    delivered=BOT_STATS.setdefault(sid,{}).setdefault("delivered_orders",[])
+                    if order_id and order_id not in delivered:
+                        title=str(getattr(order,"description","") or "").lower()
+                        for rule in cfg.get("delivery_rules",[]):
+                            keyword=str(rule.get("keyword","")).strip().lower()
+                            product=str(rule.get("text","")).strip()
+                            if keyword and product and keyword in title:
+                                account.send_message(order.chat_id,product[:4000])
+                                delivered.append(order_id); stats["delivered"]+=1; stats["sent"]+=1
+                                break
+                _run_plugins(cfg,event,account)
+            except Exception as exc:
+                stats["last_error"]=str(exc)[:240]; logging.exception("GoldDesk bot event failed")
+    except Exception as exc:
+        BOT_STATS.setdefault(sid,{})["last_error"]=str(exc)[:240]
+        logging.exception("GoldDesk bot worker stopped")
+    finally:
+        with BOT_LOCK: BOT_THREADS.pop(sid,None)
+
+@app.get("/api/bot/config")
+async def get_bot_config(request: Request):
+    sid=_sid(request); cfg=_cfg(sid)
+    with BOT_LOCK: running=sid in BOT_THREADS and BOT_THREADS[sid]["thread"].is_alive()
+    stats=BOT_STATS.get(sid,{})
+    return {"config":cfg,"running":running,
+            "stats":{k:v for k,v in stats.items() if k not in ("welcomed_chats","delivered_orders")},
+            "plugins":_plugins()}
+
+@app.put("/api/bot/config")
+async def save_bot_config(payload: BotConfigPayload,request:Request):
+    sid=_sid(request); cfg=payload.model_dump()
+    known={p["id"] for p in _plugins()}
+    cfg["plugins_enabled"]=[x for x in cfg["plugins_enabled"] if x in known]
+    cfg["commands"]=[{"trigger":str(x.get("trigger",""))[:80],"response":str(x.get("response",""))[:2000]}
+                     for x in cfg["commands"] if isinstance(x,dict)]
+    cfg["delivery_rules"]=[{"keyword":str(x.get("keyword",""))[:120],"text":str(x.get("text",""))[:2000]}
+                           for x in cfg["delivery_rules"] if isinstance(x,dict)]
+    with BOT_LOCK: BOT_CONFIG[sid]=cfg
+    return {"ok":True}
+
+@app.post("/api/bot/start")
+async def bot_start(request:Request):
+    sid=_sid(request)
+    with BOT_LOCK:
+        current=BOT_THREADS.get(sid)
+        if current and current["thread"].is_alive(): return {"ok":True,"running":True}
+        stop=threading.Event()
+        thread=threading.Thread(target=_bot_worker,args=(sid,SESSIONS[sid],stop),daemon=True)
+        BOT_THREADS[sid]={"thread":thread,"stop":stop}; thread.start()
+    return {"ok":True,"running":True}
+
+@app.post("/api/bot/stop")
+async def bot_stop(request:Request):
+    sid=_sid(request)
+    with BOT_LOCK:
+        worker=BOT_THREADS.get(sid)
+        if worker: worker["stop"].set()
+    return {"ok":True,"stopping":bool(worker)}
+
+
 @app.post("/api/logout")
 async def logout(request:Request,response:Response):
     sid=request.cookies.get(COOKIE_NAME)
-    if sid: SESSIONS.pop(sid,None)
+    if sid:
+        worker=BOT_THREADS.get(sid)
+        if worker: worker["stop"].set()
+        SESSIONS.pop(sid,None)
+        BOT_CONFIG.pop(sid,None)
+        BOT_STATS.pop(sid,None)
     response.delete_cookie(COOKIE_NAME,path="/",secure=True,httponly=True,samesite="strict")
     return {"ok":True}
