@@ -1,4 +1,4 @@
-import os, secrets, logging, threading, json, importlib.util
+import os, secrets, logging, threading, json, importlib.util, time
 from pathlib import Path
 from datetime import datetime
 from typing import Any
@@ -224,6 +224,31 @@ def _run_plugins(cfg,event,account):
             if callable(hook): hook(event,{"account":account,"send_message":account.send_message})
         except Exception: logging.exception("GoldDesk plugin failed: %s",path.name)
 
+def _auto_raise_worker(sid,account,stop_event):
+    next_raise=time.time()+24*3600
+    while not stop_event.wait(30):
+        cfg=_cfg(sid)
+        if not cfg.get("raise_enabled"):
+            next_raise=time.time()+int(cfg.get("raise_interval_hours",24))*3600
+            continue
+        if time.time()<next_raise: continue
+        try:
+            raised=0
+            for category in account.categories:
+                for sub in category.get_subcategories():
+                    if getattr(getattr(sub,"type",None),"name","")!="COMMON": continue
+                    own_lots=account.get_my_subcategory_lots(sub.id)
+                    if own_lots:
+                        account.raise_lots(category.id,[sub])
+                        raised+=len(own_lots)
+            BOT_STATS.setdefault(sid,{})["raised_lots"]=raised
+            BOT_STATS.setdefault(sid,{})["last_raise"]=int(time.time())
+            next_raise=time.time()+int(cfg.get("raise_interval_hours",24))*3600
+        except Exception as exc:
+            BOT_STATS.setdefault(sid,{})["last_error"]="Автоподнятие: "+str(exc)[:200]
+            logging.exception("GoldDesk auto raise failed")
+            next_raise=time.time()+3600
+
 def _bot_worker(sid,account,stop_event):
     try:
         runner=Runner(account)
@@ -301,7 +326,9 @@ async def bot_start(request:Request):
         if current and current["thread"].is_alive(): return {"ok":True,"running":True}
         stop=threading.Event()
         thread=threading.Thread(target=_bot_worker,args=(sid,SESSIONS[sid],stop),daemon=True)
-        BOT_THREADS[sid]={"thread":thread,"stop":stop}; thread.start()
+        raise_thread=threading.Thread(target=_auto_raise_worker,args=(sid,SESSIONS[sid],stop),daemon=True)
+        BOT_THREADS[sid]={"thread":thread,"raise_thread":raise_thread,"stop":stop}
+        thread.start(); raise_thread.start()
     return {"ok":True,"running":True}
 
 @app.post("/api/bot/stop")
