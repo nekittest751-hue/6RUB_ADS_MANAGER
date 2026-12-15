@@ -50,7 +50,7 @@ def currency_name(v):
     return getattr(v, "value", None) or str(v or "")
 
 def order_json(o):
-    st = getattr(o.status, "value", str(o.status))
+    st = getattr(o.status, "name", None) or getattr(o.status, "value", str(o.status))
     dt = getattr(o, "date", None)
     return {"id":str(o.id),"description":o.description,"price":o.price,"currency":currency_name(o.currency),
             "buyer":o.buyer_username,"buyer_id":o.buyer_id,"chat_id":str(o.chat_id),
