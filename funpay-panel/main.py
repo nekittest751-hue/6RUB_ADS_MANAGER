@@ -295,7 +295,10 @@ def _bot_worker(sid,account,stop_event):
         BOT_STATS.setdefault(sid,{})["last_error"]=str(exc)[:240]
         logging.exception("GoldDesk bot worker stopped")
     finally:
-        with BOT_LOCK: BOT_THREADS.pop(sid,None)
+        with BOT_LOCK:
+            worker=BOT_THREADS.get(sid)
+            if worker: worker["stop"].set()
+            BOT_THREADS.pop(sid,None)
 
 @app.get("/api/bot/config")
 async def get_bot_config(request: Request):
